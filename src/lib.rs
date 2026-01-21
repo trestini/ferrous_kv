@@ -1,63 +1,69 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
-type KvShard = Vec<RwLock<HashMap<String, String>>>;
-type KvItem = Arc<KvShard>;
+use dashmap::DashMap;
 
 #[derive(Debug, Clone)]
-pub struct KvStore {
-    items: KvItem,
-}
+struct KvStoreValue(String, Option<Instant>);
 
-pub struct ShardCount(u8);
-impl ShardCount {
-    pub fn new(count: u8) -> Option<Self> {
-        if count > 0 {
-            Some(ShardCount(count))
-        } else {
-            None
-        }
-    }
+#[derive(Debug, Clone, Default)]
+pub struct KvStore {
+    items: Arc<DashMap<String, KvStoreValue>>,
 }
 
 impl KvStore {
-    pub fn new(shard_count: ShardCount) -> Self {
-        let shards: KvShard = (0..shard_count.0)
-            .map(|_| RwLock::new(HashMap::new()))
-            .collect();
+    pub fn new() -> Self {
+        let instance = KvStore {
+            items: Arc::new(DashMap::new()),
+        };
 
-        KvStore {
-            items: Arc::new(shards),
-        }
+        let items = instance.items.clone();
+
+        thread::spawn(move || {
+            loop {
+                items.retain(|_, v| {
+                    if let Some(vl) = v.1 {
+                        Instant::now() <= vl
+                    } else {
+                        true
+                    }
+                });
+                thread::sleep(Duration::from_secs(3));
+            }
+        });
+
+        instance
     }
 
-    pub fn set(&self, key: String, value: String) {
-        let shard_index = self.get_shard_index(&key);
-        if let Some(shard) = self.items.get(shard_index) {
-            let mut writer = shard.write().unwrap();
-            writer.insert(key, value);
-        }
+    pub fn set(&self, key: String, value: String, ttl: Option<Duration>) {
+        let vl = if let Some(inst) = ttl {
+            KvStoreValue(value, Some(Instant::now() + inst))
+        } else {
+            KvStoreValue(value, None)
+        };
+
+        self.items.insert(key, vl);
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
-        let shard_index = self.get_shard_index(key);
-        if let Some(shard) = self.items.get(shard_index) {
-            let reader = shard.read().unwrap();
-            if let Some(ret) = reader.get(key) {
-                Some(ret.clone())
+        if let Some(vl) = self.items.get(key) {
+            let ret = vl.clone();
+            if let Some(exp) = ret.1 {
+                if Instant::now() > exp {
+                    println!("{} was lazy removed", key);
+                    None
+                } else {
+                    Some(ret.0)
+                }
             } else {
-                None
+                Some(ret.0)
             }
         } else {
             None
         }
-    }
-
-    pub fn get_shard_index(&self, key: &str) -> usize {
-        let hash = crc32fast::hash(key.as_bytes());
-        (hash as usize) % self.items.len()
     }
 }
 
@@ -66,15 +72,14 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use crate::{KvStore, ShardCount};
+    use crate::KvStore;
 
-    #[test]
     fn test_base() {
-        let store = KvStore::new(ShardCount::new(3).unwrap());
+        let store = KvStore::new();
         let c1 = store.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
-            c1.set("key".to_string(), "value1".to_string());
+            c1.set("key".to_string(), "value1".to_string(), None);
         });
 
         let actual = store.get("key");
@@ -87,12 +92,33 @@ mod tests {
     }
 
     #[test]
-    fn test_shard() {
-        let kv = KvStore::new(ShardCount::new(2).unwrap());
-        println!(
-            "usuario1: {}, usuario2: {}",
-            kv.get_shard_index("usuario1"),
-            kv.get_shard_index("usuario2")
+    fn test_ttl() {
+        let store = KvStore::new();
+        store.set("no expiry".to_string(), "no expiry".to_string(), None);
+
+        store.set(
+            "1s".to_string(),
+            "1 segundo".to_string(),
+            Some(Duration::from_secs(1)),
         );
+
+        store.set(
+            "5s".to_string(),
+            "5 segundos".to_string(),
+            Some(Duration::from_secs(5)),
+        );
+
+        store.set(
+            "10s".to_string(),
+            "10 segundos".to_string(),
+            Some(Duration::from_secs(10)),
+        );
+
+        thread::sleep(Duration::from_secs(9));
+
+        assert_eq!(store.get("no expiry"), Some("no expiry".to_string()));
+        assert_eq!(store.get("1s"), None);
+        assert_eq!(store.get("5s"), None);
+        assert_eq!(store.get("10s"), Some("10 segundos".to_string()));
     }
 }
